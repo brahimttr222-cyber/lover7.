@@ -1,0 +1,50 @@
+import 'package:cloud_functions/cloud_functions.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+
+class UnderageException implements Exception {}
+
+int ageFrom(DateTime birth, [DateTime? now]) {
+  final n = now ?? DateTime.now();
+  var age = n.year - birth.year;
+  if (n.month < birth.month || (n.month == birth.month && n.day < birth.day)) age--;
+  return age;
+}
+
+class AuthRepository {
+  final FirebaseAuth _auth;
+  final FirebaseFunctions _functions;
+  AuthRepository({FirebaseAuth? auth, FirebaseFunctions? functions})
+      : _auth = auth ?? FirebaseAuth.instance,
+        _functions = functions ?? FirebaseFunctions.instance;
+
+  Stream<User?> authState() => _auth.authStateChanges();
+  User? get currentUser => _auth.currentUser;
+
+  Future<void> signIn(String email, String password) =>
+      _auth.signInWithEmailAndPassword(email: email.trim(), password: password);
+
+  /// Client-side age check is UX only. The server (completeProfile) is authoritative.
+  Future<void> register({
+    required String email,
+    required String password,
+    required String displayName,
+    required String gender,
+    required DateTime birthDate,
+  }) async {
+    if (ageFrom(birthDate) < 18) throw UnderageException();
+    final cred = await _auth.createUserWithEmailAndPassword(email: email.trim(), password: password);
+    try {
+      await _functions.httpsCallable('completeProfile').call({
+        'displayName': displayName.trim(),
+        'gender': gender,
+        'birthDate': birthDate.toIso8601String().substring(0, 10),
+      });
+      await cred.user!.getIdToken(true); // refresh to receive the adult claim
+    } catch (_) {
+      await cred.user?.delete();
+      rethrow;
+    }
+  }
+
+  Future<void> signOut() => _auth.signOut();
+}

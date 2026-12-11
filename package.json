@@ -1,0 +1,204 @@
+const { onDocumentCreated } = require('firebase-functions/v2/firestore');
+const { onCall, HttpsError } = require('firebase-functions/v2/https');
+const { defineSecret, defineString } = require('firebase-functions/params');
+const { initializeApp } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
+const { getFirestore, FieldValue } = require('firebase-admin/firestore');
+const { getMessaging } = require('firebase-admin/messaging');
+const { AccessToken } = require('livekit-server-sdk');
+
+initializeApp();
+const db = getFirestore();
+
+const LIVEKIT_KEY = defineSecret('LIVEKIT_API_KEY');
+const LIVEKIT_SECRET = defineSecret('LIVEKIT_API_SECRET');
+const LIVEKIT_URL = defineString('LIVEKIT_URL'); // wss://your-project.livekit.cloud
+
+const pairId = (a, b) => [a, b].sort().join('_');
+
+function requireAdultAuth(req) {
+  if (!req.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+  if (req.auth.token.adult !== true) throw new HttpsError('permission-denied', '18+ only.');
+  return req.auth.uid;
+}
+
+async function isBlocked(a, b) {
+  const [x, y] = await Promise.all([
+    db.doc(`blocks/${a}_${b}`).get(),
+    db.doc(`blocks/${b}_${a}`).get(),
+  ]);
+  return x.exists || y.exists;
+}
+
+async function pushTo(uid, notification, data = {}) {
+  const snap = await db.doc(`users/${uid}/private/data`).get();
+  const tokens = (snap.exists && snap.data().fcmTokens) || [];
+  if (!tokens.length) return;
+  await getMessaging().sendEachForMulticast({
+    tokens,
+    notification,
+    data,
+    android: { priority: 'high' },
+    apns: { headers: { 'apns-priority': '10' } },
+  });
+}
+
+// ---------- Age gate (authoritative) ----------
+exports.completeProfile = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError('unauthenticated', 'Sign in required.');
+  const uid = req.auth.uid;
+  const { displayName, gender, birthDate } = req.data || {};
+
+  if (typeof displayName !== 'string' || displayName.trim().length < 2 || displayName.length > 40)
+    throw new HttpsError('invalid-argument', 'Invalid display name.');
+  if (!['male', 'female'].includes(gender))
+    throw new HttpsError('invalid-argument', 'Invalid gender.');
+  if (typeof birthDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(birthDate))
+    throw new HttpsError('invalid-argument', 'Invalid birth date.');
+
+  const b = new Date(birthDate + 'T00:00:00Z');
+  const now = new Date();
+  let age = now.getUTCFullYear() - b.getUTCFullYear();
+  const m = now.getUTCMonth() - b.getUTCMonth();
+  if (m < 0 || (m === 0 && now.getUTCDate() < b.getUTCDate())) age--;
+  if (isNaN(age) || age < 18) throw new HttpsError('failed-precondition', 'You must be 18 or older.');
+  if (age > 100) throw new HttpsError('invalid-argument', 'Invalid birth date.');
+
+  const batch = db.batch();
+  batch.set(db.doc(`users/${uid}`), {
+    displayName: displayName.trim(), gender, age, bio: '', photos: [],
+    discoverable: true, online: false, adultVerified: true, banned: false,
+    createdAt: FieldValue.serverTimestamp(),
+  }, { merge: true });
+  batch.set(db.doc(`users/${uid}/private/data`), { birthDate, fcmTokens: [] }, { merge: true });
+  await batch.commit();
+
+  await getAuth().setCustomUserClaims(uid, { ...(req.auth.token.moderator ? { moderator: true } : {}), adult: true });
+  return { ok: true };
+});
+
+// ---------- Mutual matching ----------
+exports.onLikeCreated = onDocumentCreated('likes/{likeId}', async (event) => {
+  const like = event.data.data();
+  const { fromUid, toUid } = like;
+  if (event.params.likeId !== `${fromUid}_${toUid}`) return;
+  if (await isBlocked(fromUid, toUid)) return event.data.ref.delete();
+
+  const reverse = await db.doc(`likes/${toUid}_${fromUid}`).get();
+  if (!reverse.exists) return;
+
+  const matchRef = db.doc(`matches/${pairId(fromUid, toUid)}`);
+  const created = await db.runTransaction(async (tx) => {
+    const cur = await tx.get(matchRef);
+    if (cur.exists) return false;
+    tx.set(matchRef, {
+      users: [fromUid, toUid].sort(), active: true,
+      createdAt: FieldValue.serverTimestamp(),
+      lastMessage: '', lastMessageAt: FieldValue.serverTimestamp(),
+    });
+    return true;
+  });
+  if (created) {
+    const n = { title: "It's a match! 💜", body: 'You can now chat and call.' };
+    await Promise.all([pushTo(fromUid, n, { type: 'match' }), pushTo(toUid, n, { type: 'match' })]);
+  }
+});
+
+// ---------- Messages: re-validate + notify ----------
+exports.onMessageCreated = onDocumentCreated('messages/{id}', async (event) => {
+  const msg = event.data.data();
+  const match = await db.doc(`matches/${msg.matchId}`).get();
+  if (!match.exists || !match.data().active || !match.data().users.includes(msg.senderId))
+    return event.data.ref.delete();
+
+  const preview = msg.type === 'image' ? '📷 Photo' : String(msg.text || '').slice(0, 80);
+  await match.ref.update({ lastMessage: preview, lastMessageAt: FieldValue.serverTimestamp() });
+
+  const other = match.data().users.find((u) => u !== msg.senderId);
+  const sender = await db.doc(`users/${msg.senderId}`).get();
+  await pushTo(other, { title: sender.data()?.displayName || 'LOVE MATCH', body: preview },
+    { type: 'message', matchId: msg.matchId });
+});
+
+// ---------- Block: kill the match ----------
+exports.onBlockCreated = onDocumentCreated('blocks/{id}', async (event) => {
+  const { blockerId, blockedId } = event.data.data();
+  const m = db.doc(`matches/${pairId(blockerId, blockedId)}`);
+  if ((await m.get()).exists) await m.update({ active: false });
+});
+
+// ---------- Calls ----------
+exports.startCall = onCall(async (req) => {
+  const uid = requireAdultAuth(req);
+  const { matchId, type } = req.data || {};
+  if (!['voice', 'video'].includes(type)) throw new HttpsError('invalid-argument', 'Bad call type.');
+
+  const match = await db.doc(`matches/${matchId}`).get();
+  if (!match.exists || !match.data().active || !match.data().users.includes(uid))
+    throw new HttpsError('permission-denied', 'No active match.');
+  const calleeId = match.data().users.find((u) => u !== uid);
+  if (await isBlocked(uid, calleeId)) throw new HttpsError('permission-denied', 'Unavailable.');
+
+  const ringing = await db.collection('calls')
+    .where('matchId', '==', matchId).where('status', '==', 'ringing').limit(1).get();
+  if (!ringing.empty) throw new HttpsError('already-exists', 'A call is already ringing.');
+
+  const ref = db.collection('calls').doc();
+  await ref.set({
+    matchId, callerId: uid, calleeId, type, status: 'ringing',
+    createdAt: FieldValue.serverTimestamp(),
+  });
+  const caller = await db.doc(`users/${uid}`).get();
+  await pushTo(calleeId,
+    { title: caller.data()?.displayName || 'LOVE MATCH', body: `Incoming ${type} call` },
+    { type: 'call', callId: ref.id, callType: type });
+  return { callId: ref.id };
+});
+
+// Recipient consent: only the callee can accept or reject.
+exports.respondCall = onCall(async (req) => {
+  const uid = requireAdultAuth(req);
+  const { callId, accept } = req.data || {};
+  const ref = db.doc(`calls/${callId}`);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError('not-found', 'Call not found.');
+  const c = snap.data();
+  if (c.calleeId !== uid) throw new HttpsError('permission-denied', 'Only the recipient can respond.');
+  if (c.status !== 'ringing') throw new HttpsError('failed-precondition', 'Call is no longer ringing.');
+  await ref.update({
+    status: accept ? 'accepted' : 'rejected',
+    ...(accept ? { answeredAt: FieldValue.serverTimestamp() } : { endedAt: FieldValue.serverTimestamp() }),
+  });
+  return { ok: true };
+});
+
+exports.endCall = onCall(async (req) => {
+  const uid = requireAdultAuth(req);
+  const ref = db.doc(`calls/${req.data?.callId}`);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError('not-found', 'Call not found.');
+  const c = snap.data();
+  if (![c.callerId, c.calleeId].includes(uid)) throw new HttpsError('permission-denied', 'Not your call.');
+  if (['ended', 'rejected', 'missed'].includes(c.status)) return { ok: true };
+  const status = c.status === 'ringing' ? (uid === c.callerId ? 'missed' : 'rejected') : 'ended';
+  await ref.update({ status, endedAt: FieldValue.serverTimestamp() });
+  return { ok: true };
+});
+
+// LiveKit token: caller may join only once the callee accepted.
+exports.getCallToken = onCall({ secrets: [LIVEKIT_KEY, LIVEKIT_SECRET] }, async (req) => {
+  const uid = requireAdultAuth(req);
+  const snap = await db.doc(`calls/${req.data?.callId}`).get();
+  if (!snap.exists) throw new HttpsError('not-found', 'Call not found.');
+  const c = snap.data();
+  if (![c.callerId, c.calleeId].includes(uid)) throw new HttpsError('permission-denied', 'Not your call.');
+  if (c.status !== 'accepted') throw new HttpsError('failed-precondition', 'Call not accepted.');
+  if (await isBlocked(c.callerId, c.calleeId)) throw new HttpsError('permission-denied', 'Unavailable.');
+
+  const at = new AccessToken(LIVEKIT_KEY.value(), LIVEKIT_SECRET.value(), { identity: uid, ttl: '1h' });
+  at.addGrant({
+    room: snap.id, roomJoin: true, canPublish: true, canSubscribe: true,
+    canPublishSources: c.type === 'video' ? ['microphone', 'camera'] : ['microphone'],
+  });
+  return { token: await at.toJwt(), url: LIVEKIT_URL.value() };
+});
