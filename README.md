@@ -1,25 +1,17 @@
-{
-  "@@locale": "fr",
-  "appName": "LOVE MATCH",
-  "tagline": "Rencontrez. Matchez. Connectez.",
-  "getStarted": "Commencer",
-  "signIn": "Se connecter",
-  "createAccount": "Créer un compte",
-  "haveAccount": "Déjà un compte ? Se connecter",
-  "noAccount": "Nouveau ? Créer un compte",
-  "name": "Nom affiché",
-  "email": "E-mail",
-  "password": "Mot de passe",
-  "birthDate": "Date de naissance",
-  "gender": "Genre",
-  "male": "Homme",
-  "female": "Femme",
-  "mustBe18": "Vous devez avoir 18 ans ou plus pour utiliser LOVE MATCH.",
-  "adultsOnly": "18+ uniquement",
-  "discover": "Découvrir",
-  "likes": "Likes",
-  "messages": "Messages",
-  "calls": "Appels",
-  "profile": "Profil",
-  "language": "Langue"
-}
+# LOVE MATCH — Step 1–4 foundation
+
+## Setup
+1. `flutter create --org com.lovematch --project-name love_match .`  (generates android/ and ios/)
+2. `dart pub global activate flutterfire_cli && flutterfire configure`  (creates lib/firebase_options.dart)
+3. `flutter pub get && flutter gen-l10n`
+4. In Firebase console enable Email/Password auth, Firestore, Storage, Functions (Blaze plan), Cloud Messaging.
+5. `cd functions && npm install`
+6. `firebase functions:secrets:set LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`; set `LIVEKIT_URL` in functions/.env
+7. `firebase deploy --only firestore:rules,storage,functions`
+8. `flutter run`
+
+## Security model
+- `adult` custom claim is set only by `completeProfile` (server-side age check). Every rule requires it.
+- Matches, calls: no client writes. Likes: client create only, strict shape. Messages/images: only matched, active, non-blocked users.
+- Calls: `startCall` verifies the match; only the callee can `respondCall`; `getCallToken` refuses until status == accepted.
+- Reports are write-only for users; moderators (custom claim `moderator`) review them.

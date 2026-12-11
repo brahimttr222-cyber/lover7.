@@ -1,25 +1,5 @@
-{
-  "@@locale": "ar",
-  "appName": "LOVE MATCH",
-  "tagline": "تعارفوا. تطابقوا. تواصلوا.",
-  "getStarted": "ابدأ الآن",
-  "signIn": "تسجيل الدخول",
-  "createAccount": "إنشاء حساب",
-  "haveAccount": "لديك حساب؟ سجّل الدخول",
-  "noAccount": "جديد هنا؟ أنشئ حسابًا",
-  "name": "الاسم المعروض",
-  "email": "البريد الإلكتروني",
-  "password": "كلمة المرور",
-  "birthDate": "تاريخ الميلاد",
-  "gender": "الجنس",
-  "male": "رجل",
-  "female": "امرأة",
-  "mustBe18": "يجب أن يكون عمرك 18 سنة أو أكثر لاستخدام LOVE MATCH.",
-  "adultsOnly": "للبالغين فقط +18",
-  "discover": "اكتشف",
-  "likes": "الإعجابات",
-  "messages": "الرسائل",
-  "calls": "المكالمات",
-  "profile": "الملف الشخصي",
-  "language": "اللغة"
-}
+arb-dir: lib/localization
+template-arb-file: app_en.arb
+output-dir: lib/localization/generated
+output-localization-file: app_localizations.dart
+synthetic-package: false

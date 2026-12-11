@@ -1,30 +1,5 @@
-import 'package:cloud_firestore/cloud_firestore.dart';
-
-class MatchModel {
-  final String id;
-  final List<String> users;
-  final bool active;
-  final String lastMessage;
-  final DateTime? lastMessageAt;
-
-  const MatchModel({
-    required this.id,
-    required this.users,
-    required this.active,
-    this.lastMessage = '',
-    this.lastMessageAt,
-  });
-
-  String otherUid(String me) => users.firstWhere((u) => u != me);
-
-  factory MatchModel.fromDoc(DocumentSnapshot<Map<String, dynamic>> d) {
-    final m = d.data() ?? {};
-    return MatchModel(
-      id: d.id,
-      users: List<String>.from(m['users'] ?? const []),
-      active: m['active'] ?? false,
-      lastMessage: m['lastMessage'] ?? '',
-      lastMessageAt: (m['lastMessageAt'] as Timestamp?)?.toDate(),
-    );
-  }
+{
+  "firestore": { "rules": "firestore.rules" },
+  "storage": { "rules": "storage.rules" },
+  "functions": [{ "source": "functions", "codebase": "default" }]
 }
